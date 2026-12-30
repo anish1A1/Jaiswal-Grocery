@@ -44,6 +44,7 @@ INSTALLED_APPS = [
     "rest_framework",
     "rest_framework_simplejwt",
     "corsheaders",
+    "django_filters",
     
      # Local apps
     "authentication",
@@ -73,7 +74,7 @@ CORS_ALLOW_CREDENTIALS = True
 ROOT_URLCONF = 'config.urls'
 
 # Custom User Model
-# AUTH_USER_MODEL ='authentication.User'
+AUTH_USER_MODEL ='authentication.User'
 
 
 
