@@ -1,0 +1,73 @@
+================================================================================
+JAISWAL GROCERY - BACKEND NOTES
+App: authentication
+File: backend/authentication/urls.py
+================================================================================
+
+OVERVIEW
+--------
+This file maps all customer authentication, profile management, and saved 
+address routes. Unlike `catalog/urls.py` (which uses only a router because every 
+view is a `ModelViewSet`), this file combines:
+1. Explicit `path()` routes with `.as_view()` for single-action views (`APIView`, 
+   `CreateAPIView`, `RetrieveUpdateAPIView`, and SimpleJWT's `TokenRefreshView`).
+2. `DefaultRouter` for `UserAddressViewSet` (which supports full CRUD on 
+   multiple saved delivery addresses).
+
+--------------------------------------------------------------------------------
+1. Explicit Authentication & Profile Endpoints
+--------------------------------------------------------------------------------
+(Assuming mounted under `/api/auth/` in `config/urls.py`)
+
+- `POST  /api/auth/register/` (`RegisterView`, name=`"auth-register"`)
+  * Creates a new customer account and immediately returns `{ user, tokens }`.
+
+- `POST  /api/auth/login/` (`LoginView`, name=`"auth-login"`)
+  * Normalizes phone number, verifies password, and returns `{ user, tokens }`.
+
+- `POST  /api/auth/logout/` (`LogoutView`, name=`"auth-logout"`)
+  * Blacklists the submitted `refresh` token so it can no longer mint new 
+    access tokens.
+
+- `POST  /api/auth/token/refresh/` (`TokenRefreshView`, name=`"token-refresh"`)
+  * Uses SimpleJWT's built-in view: accepts `{"refresh": "<token>"}` and returns 
+    a fresh `{"access": "<new_access_token>"}` (plus a new `refresh` token if 
+    `ROTATE_REFRESH_TOKENS=True` is set in `settings.py`).
+  * Used by the Next.js Axios response interceptor whenever an API call fails 
+    with `401 Unauthorized` due to an expired access token.
+
+- `GET, PATCH  /api/auth/profile/` (`ProfileView`, name=`"auth-profile"`)
+  * Reads or updates the currently logged-in user (`request.user`) without 
+    needing a user UUID in the URL.
+
+- `POST  /api/auth/change-password/` (`ChangePasswordView`, name=`"auth-change-password"`)
+  * Verifies `old_password` and hashes `new_password` for the logged-in user.
+
+--------------------------------------------------------------------------------
+2. Router-Generated Address Endpoints (`UserAddressViewSet`)
+--------------------------------------------------------------------------------
+- `router.register("addresses", UserAddressViewSet, basename="user-address")`
+  * `GET, POST         /api/auth/addresses/`      -> List my addresses / Add new
+  * `GET, PATCH, DELETE /api/auth/addresses/{id}/` -> View / Edit / Delete one
+- Why `basename="user-address"` is required:
+  * `UserAddressViewSet` defines `get_queryset()` instead of a class-level 
+    `queryset = ...`, so DRF needs an explicit `basename` to generate reverse 
+    route names (`user-address-list`, `user-address-detail`).
+
+--------------------------------------------------------------------------------
+3. Why `path("", include(router.urls))` Is Placed at the Bottom
+--------------------------------------------------------------------------------
+- Keeping explicit paths (`register/`, `login/`, `profile/`, etc.) listed above 
+  `include(router.urls)` guarantees static routes are matched first and keeps 
+  URL resolution clean and predictable.
+
+--------------------------------------------------------------------------------
+QUICK REMINDERS WHEN REOPENING THIS FILE
+--------------------------------------------------------------------------------
+1. Always include the trailing `/` in Next.js Axios calls (e.g., `/api/auth/login/`, 
+   `/api/auth/token/refresh/`) so Django doesn't redirect `POST` requests.
+2. If `ROTATE_REFRESH_TOKENS = True` and `BLACKLIST_AFTER_ROTATION = True` are 
+   enabled in `settings.py`, `/api/auth/token/refresh/` returns BOTH a new 
+   `access` token AND a new `refresh` token—your Axios interceptor must save 
+   both!
+================================================================================
