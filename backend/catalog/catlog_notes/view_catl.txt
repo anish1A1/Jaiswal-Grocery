@@ -1,0 +1,128 @@
+================================================================================
+JAISWAL GROCERY - BACKEND NOTES
+App: catalog
+File: backend/catalog/views.py
+================================================================================
+
+OVERVIEW
+--------
+This file defines the REST API endpoints (ViewSets) and custom permission rules 
+for browsing and managing Categories, Products, Product Variants (pack sizes), 
+and Product Gallery Images.
+
+Why this architecture:
+- Uses DRF `ModelViewSet` so each resource automatically gets all 5 standard 
+  REST operations (`list`, `create`, `retrieve`, `update/partial_update`, 
+  `destroy`) without writing separate view functions.
+- Enforces public read access (`GET`) for shoppers while locking all write 
+  operations (`POST`, `PUT`, `PATCH`, `DELETE`) to staff/admin users.
+
+
+--------------------------------------------------------------------------------
+1. IsAdminOrReadOnly (Custom Permission Class)
+--------------------------------------------------------------------------------
+Why it exists:
+DRF's built-in `IsAdminUser` blocks EVERYONE (including shoppers) from even 
+viewing (`GET`) products unless they are staff. In a grocery store, customers 
+must be able to browse the catalog without logging in, while product/price 
+changes stay restricted to admins.
+
+How & Why it works:
+- `if request.method in ("GET", "HEAD", "OPTIONS"): return True`
+  * Allows any guest or logged-in customer to read data safely.
+- `return super().has_permission(request, view)`
+  * For any write request (`POST`, `PUT`, `PATCH`, `DELETE`), delegates to 
+    `IsAdminUser`, which verifies `request.user and request.user.is_staff`.
+- Tip: If another app (like `orders`) ever needs this exact permission, move it 
+  into a shared `permissions.py` file and import it.
+
+
+--------------------------------------------------------------------------------
+2. CategoryViewSet (/api/categories/)
+--------------------------------------------------------------------------------
+Why it exists:
+Manages grocery categories for the storefront navigation/sidebar and admin panel.
+
+Key Decisions & Why:
+- `lookup_field = "slug"`:
+  * By default, DRF looks up single records by primary key (`/api/categories/<uuid>/`).
+  * Setting `lookup_field = "slug"` lets Next.js fetch categories using clean, 
+    readable URLs like `/api/categories/rice-and-grains/`.
+- `get_queryset(self)` (Staff vs. Customer Visibility):
+  * If `request.user.is_authenticated and request.user.is_staff`: returns 
+    `Category.objects.all()` so admins can see and re-enable hidden 
+    (`is_active=False`) categories.
+  * Otherwise: returns `Category.objects.filter(is_active=True)` so shoppers 
+    never see inactive categories.
+
+
+--------------------------------------------------------------------------------
+3. ProductViewSet (/api/products/)
+--------------------------------------------------------------------------------
+Why it exists:
+Powers the storefront product grid, category pages, search bar, sorting, and 
+product detail views.
+
+Key Decisions & Why:
+- `filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]`:
+  * `DjangoFilterBackend`: Enables exact query filtering via `filterset_fields` 
+    (e.g., `?category__slug=atta-and-flour` or `?brand=Aashirvaad`).
+  * `SearchFilter`: Enables keyword search via `search_fields` across product 
+    name, brand, description, and variant SKU (`?search=ASH-ATTA-5KG`).
+  * `OrderingFilter`: Enables sorting via `ordering_fields` (`?ordering=-created_at` 
+    for newest first or `?ordering=name` for A-Z).
+- `get_queryset(self)` (Why `select_related`, `prefetch_related`, `Prefetch`, and `distinct` are used):
+  * `.select_related("category")`: Performs a SQL `INNER JOIN` to fetch the 
+    category in the SAME query, preventing an extra SQL query per product when 
+    `ProductSerializer` reads `category.name`.
+  * `Prefetch("variants", queryset=active_variants)`: Loads all active pack 
+    variants for all products in ONE bulk query instead of querying per product, 
+    while filtering out `is_active=False` pack sizes.
+  * `"images"` inside `.prefetch_related(...)`: Loads all secondary gallery 
+    photos in ONE bulk query so `ProductSerializer` doesn't hit the DB per item.
+  * `.filter(is_active=True)`: Hides inactive/draft products from customers.
+  * `.distinct()`: Crucial when searching across a reverse ForeignKey like 
+    `variants__sku`—without `.distinct()`, a product with 2 matching variants 
+    would appear twice in search results.
+
+
+--------------------------------------------------------------------------------
+4. ProductVarientViewSet (/api/product-variants/)
+--------------------------------------------------------------------------------
+Why it exists:
+Lets admins create, update prices/stock, or delete individual pack sizes 
+(`1 kg`, `5 kg`, etc.) independently from the parent `Product`.
+
+Key Decisions & Why:
+- `ProductVarient.objects.select_related("product").filter(is_active=True)`:
+  * Joins `product` in a single query and restricts public reads to active pack 
+    sizes.
+- Reminder: If admins ever need to `PATCH` or reactivate an `is_active=False` 
+  variant through `/api/product-variants/{id}/`, override `get_queryset()` with 
+  the same `is_staff` check used in `CategoryViewSet`.
+
+
+--------------------------------------------------------------------------------
+5. ProductImageViewSet (/api/product-images/)
+--------------------------------------------------------------------------------
+Why it exists:
+Lets admins upload (`POST` using `FormData`), reorder (`display_order`), or 
+delete extra gallery images (`ProductImage`) for a product's detail page.
+
+Key Decisions & Why:
+- Uses `.select_related("product").all()` and `IsAdminOrReadOnly` so shoppers 
+  can view gallery images while only staff can upload or delete them.
+
+
+--------------------------------------------------------------------------------
+QUICK REMINDERS WHEN REOPENING THIS FILE
+--------------------------------------------------------------------------------
+1. Router `basename` rule in `catalog/urls.py`:
+   Because `CategoryViewSet` and `ProductViewSet` define `get_queryset()` instead 
+   of a class-level `queryset = ...`, you MUST pass `basename` when registering 
+   them in `urls.py`:
+       router.register("categories", CategoryViewSet, basename="category")
+       router.register("products", ProductViewSet, basename="product")
+2. `from django.shortcuts import render` at the top of the file is unused 
+   boilerplate and can be removed anytime.
+================================================================================

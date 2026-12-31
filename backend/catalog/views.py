@@ -36,20 +36,22 @@ class ProductViewSet(viewsets.ModelViewSet):
     serializer_class = ProductSerializer
     permission_classes = [IsAdminOrReadOnly]
     filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
-    search_filelds = ["name", "brand", "description", "variants__sku"]
+    filterset_fields = ["category__slug", "brand"]
+    search_fields = ["name", "brand", "description", "variants__sku"]
     ordering_fields = ["created_at", "name"]
-    
+
     def get_queryset(self):
         active_variants = ProductVarient.objects.filter(is_active=True)
         return (
-            Product.objects
-            .select_related("category")
+            Product.objects.select_related("category")
             .prefetch_related(
-                Prefetch(queryset=active_variants),
-                "images",     
-                )
+                Prefetch("variants", queryset=active_variants),
+                "images",
+            )
             .filter(is_active=True)
-        )    
+            .distinct()
+        )
+  
 
 class ProductVarientViewSet(viewsets.ModelViewSet):
     queryset = ProductVarient.objects.select_related("product").filter(is_active=True)

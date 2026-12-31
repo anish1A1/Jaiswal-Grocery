@@ -1,0 +1,125 @@
+================================================================================
+JAISWAL GROCERY - BACKEND NOTES
+App: catalog
+File: backend/catalog/serializers.py
+================================================================================
+
+OVERVIEW
+--------
+This file converts our catalog database models (`Category`, `Product`, 
+`ProductVarient`, `ProductImage`) into JSON for the Next.js frontend and 
+validates incoming data when admins create or edit items.
+
+Why this architecture (Two-Step Write + Nested Read):
+- On `GET /api/products/`, `ProductSerializer` embeds `variants` and `images` 
+  inside the product JSON so the storefront gets everything in ONE API call.
+- On `POST` / `PATCH`, `variants` and `images` are `read_only=True`. Why? 
+  Because image uploads require `multipart/form-data` (FormData), which cannot 
+  cleanly send nested JSON arrays of variants at the same time. So the admin 
+  panel creates the `Product` first, then attaches variants and gallery images 
+  via their own endpoints.
+
+
+--------------------------------------------------------------------------------
+1. CategorySerializer
+--------------------------------------------------------------------------------
+Why it exists:
+Formats grocery categories for the navbar/sidebar filters and validates category 
+creation/edits in the admin panel.
+
+Key Decisions & Why:
+- `read_only_fields = ["id", "slug"]`:
+  * `id` is an auto-generated UUID.
+  * `slug` is generated automatically inside `Category.save()` from `name` 
+    using `generate_unique_slug()`. Making it read-only prevents admins from 
+    accidentally typing invalid URL characters or breaking slug uniqueness.
+
+
+--------------------------------------------------------------------------------
+2. ProductVariantSerializer
+--------------------------------------------------------------------------------
+Why it exists:
+Handles individual pack sizes (`1 kg`, `5 kg`, `500 ml`), exposes computed helper 
+properties to the frontend, and blocks invalid pricing before hitting the DB.
+
+Key Decisions & Why:
+- `pack_label = serializers.CharField(read_only=True)`:
+  * Reads `@property def pack_label` from `ProductVarient` (e.g., `"5 kg"`). 
+    Why? Keeps formatting logic in one backend place so the frontend doesn't 
+    have to strip `.00` decimals itself.
+- `in_stock = serializers.BooleanField(read_only=True)`:
+  * Reads `@property def in_stock` (`is_active and stock_quantity > 0`). 
+    Why? Gives Next.js a simple `true/false` boolean to enable/disable the 
+    "Add to Cart" button without exposing raw inventory rules.
+- `validate(self, attrs)` (Why we used `getattr` with `self.instance`):
+  * Code:
+        mrp = attrs.get("mrp", getattr(self.instance, "mrp", None))
+        selling_price = attrs.get("selling_price", getattr(self.instance, "selling_price", None))
+  * Why we did this:
+    1. On a `POST` (create), `attrs` contains both `mrp` and `selling_price`, 
+       and `self.instance` is `None`.
+    2. On a `PATCH` (partial update), an admin might ONLY send `{"selling_price": 500}` 
+       without re-sending `mrp`. `attrs.get("mrp")` would be missing, so 
+       `getattr(self.instance, "mrp", None)` safely grabs the existing `mrp` 
+       from the database row so we can still compare `selling_price > mrp`.
+    3. Why validate here when we already have a DB `CheckConstraint`? Because a 
+       database constraint violation throws a `500 IntegrityError`, whereas 
+       serializer validation returns a clean `400 Bad Request` JSON message that 
+       the frontend form can display directly to the user.
+
+
+--------------------------------------------------------------------------------
+3. ProductImageSerializer
+--------------------------------------------------------------------------------
+Why it exists:
+Handles uploading and ordering extra gallery images (`ProductImage`) for a 
+product's detail page (e.g., back label, ingredients, nutrition chart).
+
+Key Decisions & Why:
+- Includes `"product"` as a writable ForeignKey field so when uploading an extra 
+  image (`POST /api/product-images/`), we pass the parent `Product` UUID along 
+  with the image file.
+
+
+--------------------------------------------------------------------------------
+4. ProductSerializer
+--------------------------------------------------------------------------------
+Why it exists:
+The primary serializer for storefront product cards, search results, product 
+detail pages, and admin product management.
+
+Key Decisions & Why:
+- `category` + `category_name`:
+  * `category` accepts a Category UUID when creating/updating a product (`POST`/`PATCH`).
+  * `category_name = serializers.CharField(source="category.name", read_only=True)` 
+    follows the ForeignKey to include the readable category name in `GET` 
+    responses so the frontend doesn't have to make a second API call just to 
+    display the category badge.
+- `image` vs `images`:
+  * `image` is the single primary thumbnail on `Product` (used on fast storefront 
+    grids).
+  * `images = ProductImageSerializer(many=True, read_only=True)` pulls all extra 
+    gallery photos via `related_name="images"` on `ProductImage.product`.
+- `variants = ProductVariantSerializer(many=True, read_only=True)`:
+  * Pulls all pack sizes via `related_name="variants"` on `ProductVarient.product` 
+    so customers can switch pack sizes (e.g., 1 kg vs 5 kg) directly on the 
+    product card.
+- `read_only_fields = ["id", "slug", "created_at"]`:
+  * Protects auto-generated fields (`id`, `slug`, `created_at`) from being 
+    overwritten by API requests.
+
+
+--------------------------------------------------------------------------------
+QUICK REMINDERS WHEN REOPENING THIS FILE
+--------------------------------------------------------------------------------
+1. Performance dependency: Because `ProductSerializer` reads `category.name`, 
+   `variants`, and `images`, `ProductViewSet.get_queryset()` MUST use 
+   `.select_related("category")` and `.prefetch_related(...)` or every product 
+   list request will trigger dozens of slow N+1 SQL queries.
+2. File uploads: Any `POST`/`PATCH` containing `image` must use `FormData` 
+   (`multipart/form-data`), not raw JSON.
+3. Duplicate pack sizes: `ProductVarient` has a DB `UniqueConstraint` on 
+   `["product", "unit_value", "unit_type"]`. If you want a friendly 400 JSON 
+   error instead of a 500 `IntegrityError` when an admin adds a duplicate pack 
+   size, add `UniqueTogetherValidator` in `ProductVariantSerializer.Meta`.
+================================================================================

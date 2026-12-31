@@ -1,0 +1,138 @@
+================================================================================
+JAISWAL GROCERY - BACKEND NOTES
+App: catalog
+File: backend/catalog/models.py
+================================================================================
+
+OVERVIEW
+--------
+This file defines the grocery store's catalog structure using a 4-model design:
+1. Category       -> Storefront sections (e.g., Atta & Flour, Dairy, Snacks).
+2. Product        -> The general item (e.g., Aashirvaad Whole Wheat Atta).
+3. ProductVarient -> Specific pack sizes, prices, SKUs, and stock (e.g., 1 kg, 5 kg).
+4. ProductImage   -> Extra gallery photos for a product's detail page.
+
+Why separate Product and ProductVarient?
+In a grocery store, the same item comes in multiple weights/pack sizes, each with 
+its own price, stock count, and SKU. Separating them avoids duplicating product 
+descriptions and images while letting customers switch pack sizes on one card.
+
+
+--------------------------------------------------------------------------------
+1. generate_unique_slug(model_class, text) (Helper Function)
+--------------------------------------------------------------------------------
+Why it exists:
+Converts human-readable names into clean, URL-safe slugs (e.g., "Rice & Grains" 
+-> "rice-grains") for frontend routes and SEO.
+
+How it works:
+1. Runs `slugify(text)` to create `base_slug`.
+2. Checks `model_class.objects.filter(slug=slug).exists()`.
+3. If another row already uses that slug, appends a random 6-character UUID hex 
+   suffix (e.g., `aashirvaad-atta-3f8a1c`) until it is guaranteed unique.
+
+
+--------------------------------------------------------------------------------
+2. Category
+--------------------------------------------------------------------------------
+Purpose:
+Top-level grocery categories displayed in navigation bars and storefront filters.
+
+Important Fields & Meta:
+- id: UUID primary key.
+- name: `unique=True` so duplicate category names cannot be created.
+- slug: Auto-generated in `save()` ONLY `if not self.slug:` (editing a category's 
+  display name later will NOT break existing URLs).
+- image: Optional category icon/banner stored in `media/categories/`.
+- display_order: Controls manual storefront sorting (0, 1, 2...).
+- is_active: `db_index=True` speeds up filtering out hidden categories.
+- Meta.verbose_name_plural = "Categories": Fixes Django Admin's default "Categorys".
+- Meta.ordering = ["display_order", "name"]: Sorts by display_order first, then A-Z.
+
+
+--------------------------------------------------------------------------------
+3. Product
+--------------------------------------------------------------------------------
+Purpose:
+Represents the parent grocery item. Holds shared metadata while delegating 
+pricing and stock to its child `ProductVarient` rows.
+
+Important Fields & Meta:
+- category: `ForeignKey(Category, on_delete=models.PROTECT, related_name="products")`.
+  * `models.PROTECT`: Prevents accidentally deleting a Category if products are 
+    still assigned to it (raises `ProtectedError`).
+  * `related_name="products"`: Allows `category.products.all()`.
+- brand: Optional brand name (e.g., "Aashirvaad", "Amul").
+- slug: Auto-generated from `f"{self.brand} {self.name}".strip()` on first save.
+- image: Main thumbnail image (`media/products/`) for fast storefront product 
+  cards without needing to join the `ProductImage` table on list views.
+- is_active: `db_index=True` for fast storefront filtering.
+- Meta.ordering = ["-created_at"]: Shows newest products first by default.
+- Meta.indexes:
+  * `models.Index(fields=["category", "is_active"])`: Composite B-tree index 
+    that makes `Product.objects.filter(category=..., is_active=True)` instant.
+
+
+--------------------------------------------------------------------------------
+4. ProductVarient (Pack Sizes, Pricing & Inventory)
+--------------------------------------------------------------------------------
+(Note: Spelled `ProductVarient` in code — keep consistent across imports!)
+
+Purpose:
+Represents a single purchasable SKU/pack size of a `Product`. Cart items and 
+order items point to `ProductVarient`, NOT `Product`.
+
+Important Fields:
+- UnitType (`models.TextChoices`): Restricts units to clean, standardized values 
+  (`kg`, `g`, `L`, `ml`, `pc`, `pkt`, `dz`).
+- product: `ForeignKey(Product, on_delete=models.CASCADE, related_name="variants")`.
+  * Deleting a Product deletes all its pack variants (`CASCADE`).
+- sku: Unique Stock Keeping Unit code (e.g., `ASH-ATTA-5KG`) for inventory & staff 
+  search. Nullable/blank so it's optional if not assigned yet.
+- unit_value + unit_type: Combines to form the pack size (e.g., `5.00` + `kg`).
+- mrp & selling_price: `DecimalField(max_digits=10, decimal_places=2)` — ALWAYS 
+  use `DecimalField` (never `FloatField`) for money to avoid rounding bugs.
+- stock_quantity: `PositiveIntegerField(default=0)` prevents negative inventory.
+- is_default: Marks which pack size is selected by default on the product card.
+- is_active: Lets you hide a specific pack size without deleting past order history.
+
+Database-Level Constraints (`Meta.constraints`):
+Enforced directly inside PostgreSQL/SQLite even if DRF serializers are bypassed:
+1. `UniqueConstraint(fields=["product", "unit_value", "unit_type"])`:
+   Blocks adding two identical "5 kg" variants to the same product, while still 
+   allowing "1 kg" and "5 kg".
+2. `CheckConstraint(condition=Q(selling_price__lte=F("mrp")))`:
+   Guarantees `selling_price` can never exceed `mrp` (`<=`).
+
+Computed Properties (Not stored in DB, usable in Python & Serializers):
+- `pack_label`: Formats `unit_value` cleanly without trailing `.00` using `:g` 
+  (e.g., `1.00 kg` -> `"1 kg"`, `500.00 g` -> `"500 g"`).
+- `in_stock`: Returns `True` only when both `is_active` is True and 
+  `stock_quantity > 0`.
+
+
+--------------------------------------------------------------------------------
+5. ProductImage (Additional Gallery Images)
+--------------------------------------------------------------------------------
+Purpose:
+Stores extra photos (back label, nutrition facts, side angles) for a product's 
+detail page while keeping `Product.image` fast for category grids.
+
+Important Fields & Meta:
+- product: `ForeignKey(Product, on_delete=models.CASCADE, related_name="images")`.
+- image: Saved under `media/products/gallery/`.
+- alt_text: Accessibility / fallback description.
+- display_order: Controls image carousel order.
+- Meta.ordering = ["display_order", "created_at"].
+
+
+--------------------------------------------------------------------------------
+QUICK REMINDERS WHEN REOPENING THIS FILE
+--------------------------------------------------------------------------------
+1. Notice the class spelling is `ProductVarient` (with an 'e') — always import it 
+   with that exact spelling unless you rename it and run a migration.
+2. Violating `UniqueConstraint` or `CheckConstraint` raises `IntegrityError` at 
+   the DB level; always mirror those checks in `serializers.py` for clean 400s.
+3. Because `ImageField` is used here, `Pillow` must stay installed in `venv` and 
+   `MEDIA_URL` / `MEDIA_ROOT` must be configured in `settings.py`.
+================================================================================
