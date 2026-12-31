@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import Category, Product, ProductVarient
+from .models import Category, Product, ProductVarient, ProductImage
 
 
 class CategorySerializer(serializers.ModelSerializer):
@@ -42,11 +42,17 @@ class ProductVariantSerializer(serializers.ModelSerializer):
                 {"selling_price": "Selling price cannot be higher than MRP."}
             )
         return attrs
-    
+
+class ProductImageSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ProductImage
+        fields = ["id", "product", "image", "alt_text", "display_order"]
+        read_only_fields = ["id"]
+        
 class ProductSerializer(serializers.ModelSerializer):
     category_name = serializers.CharField(source="category.name", read_only=True)
     variants = ProductVariantSerializer(many=True, read_only=True)
-
+    images = ProductImageSerializer(many=True, read_only=True)
     class Meta:
         model = Product
         fields = [
@@ -57,10 +63,12 @@ class ProductSerializer(serializers.ModelSerializer):
             "brand",
             "slug",
             "description",
-            "image",
+            "image",        # primary image of product
+            "images",       #secondary image (extra images)
             "is_active",
             "variants",
             "created_at",
         ]
         read_only_fields = ["id", "slug", "created_at"]
-    
+
+

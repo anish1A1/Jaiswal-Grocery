@@ -126,7 +126,7 @@ class ProductVarient(models.Model):
     def __str__(self):
         return f"{self.product.name} - {self.pack_label}"
     
-
+# We keep a main image field on Product for fast storefront grids and add a separate ProductImage model linked to Product
 class ProductImage(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     product = models.ForeignKey(

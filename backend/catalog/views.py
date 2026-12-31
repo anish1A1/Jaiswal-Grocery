@@ -2,10 +2,11 @@ from django.shortcuts import render
 from rest_framework.permissions import IsAdminUser
 from rest_framework import viewsets, filters
 from django_filters.rest_framework import DjangoFilterBackend # type: ignore
-from .models import Category, Product, ProductVarient
+from .models import Category, Product, ProductImage, ProductVarient
 from django.db.models import Prefetch
 from .serializers import (
     CategorySerializer,
+    ProductImageSerializer,
     ProductSerializer,
     ProductVariantSerializer,
 )
@@ -43,11 +44,19 @@ class ProductViewSet(viewsets.ModelViewSet):
         return (
             Product.objects
             .select_related("category")
-            .prefetch_related(Prefetch(queryset=active_variants))
+            .prefetch_related(
+                Prefetch(queryset=active_variants),
+                "images",     
+                )
             .filter(is_active=True)
         )    
 
 class ProductVarientViewSet(viewsets.ModelViewSet):
     queryset = ProductVarient.objects.select_related("product").filter(is_active=True)
     serializer_class = ProductVariantSerializer
+    permission_classes = [IsAdminOrReadOnly]
+
+class ProductImageViewSet(viewsets.ModelViewSet):
+    queryset = ProductImage.objects.select_related("product").all()
+    serializer_class = ProductImageSerializer
     permission_classes = [IsAdminOrReadOnly]
