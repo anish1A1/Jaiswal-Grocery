@@ -1,0 +1,6 @@
+
+we added in settings 
+"DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
+    "PAGE_SIZE": 20,
+
+(Note: With PageNumberPagination, your list endpoints like /api/catalog/products/ will return { "count": ..., "next": ..., "previous": ..., "results": [...] }—keep this in mind when wiring up TanStack Query in Next.js).
