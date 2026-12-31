@@ -78,7 +78,7 @@ class ProductVarient(models.Model):
         Product, on_delete=models.CASCADE, related_name="variants"
     )
     sku = models.CharField(max_length=64, unique=True, null=True, blank=True)
-
+    # sku e.g: ASH-ATTA-1KG, 5 kg pack: ASH-ATTA-5KG   for Aashirvaad Whole Wheat Atta. helps to track track inventory, sales, and orders.
     # Pack Size (e.g., 500 g, 1 kg, 1 pc)
     unit_value = models.DecimalField(max_digits=8, decimal_places=2, default=1)
     unit_type = models.CharField(

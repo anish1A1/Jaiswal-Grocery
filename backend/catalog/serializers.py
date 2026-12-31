@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import Category, Product, ProductVariant
+from .models import Category, Product, ProductVarient
 
 
 class CategorySerializer(serializers.ModelSerializer):
@@ -14,7 +14,7 @@ class ProductVariantSerializer(serializers.ModelSerializer):
     in_stock = serializers.BooleanField(read_only=True)
 
     class Meta:
-        model = ProductVariant
+        model = ProductVarient
         fields = [
             "id",
             "product",

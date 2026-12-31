@@ -1,0 +1,5 @@
+
+How Your Cart & Orders Will Use This Later
+
+In your Zustand cart and orders app, store variant_id (not product_id) alongside quantity. That way, ordering "Jeera Masino Rice - 5 kg" deducts stock from the exact 5 kg variant and snapshots its exact price.
+

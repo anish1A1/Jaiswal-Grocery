@@ -1,8 +1,9 @@
 from django.shortcuts import render
 from rest_framework.permissions import IsAdminUser
 from rest_framework import viewsets, filters
-from .models import Category, Product, ProductVariant
-
+from django_filters.rest_framework import DjangoFilterBackend # type: ignore
+from .models import Category, Product, ProductVarient
+from django.db.models import Prefetch
 from .serializers import (
     CategorySerializer,
     ProductSerializer,
@@ -20,12 +21,33 @@ class IsAdminOrReadOnly(IsAdminUser):
 
 # ModelViewSet provides us GenericViewSet + All 5 CRUD operations
 class CategoryViewSet(viewsets.ModelViewSet):
-    queryset = Category.objects.filter(is_active=True)
     serializer_class = CategorySerializer
     permission_classes = [IsAdminOrReadOnly]
-    lookup_field = 'slug'
+    lookup_field = 'slug'   #needed for GET /categories/{slug}/   and also for put, patch and delete
+    # default is id (pk).  but With lookup_field = "slug"  results: /api/categories/rice-and-grains/
     
     def get_queryset(self):
         if self.request.user.is_authenticated and self.request.user.is_staff == True:
             return Category.objects.all()
-        return super().get_queryset()
+        return Category.objects.filter(is_active=True)
+    
+class ProductViewSet(viewsets.ModelViewSet):
+    serializer_class = ProductSerializer
+    permission_classes = [IsAdminOrReadOnly]
+    filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
+    search_filelds = ["name", "brand", "description", "variants__sku"]
+    ordering_fields = ["created_at", "name"]
+    
+    def get_queryset(self):
+        active_variants = ProductVarient.objects.filter(is_active=True)
+        return (
+            Product.objects
+            .select_related("category")
+            .prefetch_related(Prefetch(queryset=active_variants))
+            .filter(is_active=True)
+        )    
+
+class ProductVarientViewSet(viewsets.ModelViewSet):
+    queryset = ProductVarient.objects.select_related("product").filter(is_active=True)
+    serializer_class = ProductVariantSerializer
+    permission_classes = [IsAdminOrReadOnly]
