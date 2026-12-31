@@ -76,6 +76,8 @@ ROOT_URLCONF = 'config.urls'
 # Custom User Model
 AUTH_USER_MODEL ='authentication.User'
 
+FREE_DELIVERY_MIN_AMOUNT = "500.00"
+STANDARD_DELIVERY_FEE = "50.00"
 
 
 # Django REST Framework & JWT

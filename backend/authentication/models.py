@@ -26,7 +26,7 @@ class UserManager(BaseUserManager):
         return self.create_user(phone, full_name, password, **extra_fields)
     
 # Creating User model with the help of the above UserManager
-class User(AbstractBaseUser, PermissionsMixin):
+class User(AbstractBaseUser, PermissionsMixin):  # pyright: ignore[reportIncompatibleVariableOverride]
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     phone = models.CharField(max_length=10, unique=True)
     full_name = models.CharField(max_length=150)
