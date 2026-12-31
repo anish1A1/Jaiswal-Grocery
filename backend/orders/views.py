@@ -1,9 +1,9 @@
-from django.shortcuts import render
 from django.db import transaction
-from django.db import models
-from rest_framework import viewsets, status
+from django.db.models import F
+from django.utils import timezone
+from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.permissions import IsAuthenticated, IsAdminUser
+from rest_framework.permissions import IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
 from catalog.models import ProductVarient
 from .models import Order
@@ -18,6 +18,13 @@ class OrderViewSet(viewsets.ModelViewSet):
     filterset_fields = ["status", "payment_method", "payment_status", "assigned_to"]
     search_fields = ["order_number", "recipient_name", "recipient_phone", "ward_or_area"]
     ordering_fields = ["created_at", "total_amount"]
+    
+    # Added get_permissions() so regular customers cannot hit the built-in PATCH /api/orders/{id}/ endpoint and modify order fields directly (forcing them to use /cancel/ while locking direct PATCH edits to admins).
+    
+    def get_permissions(self):
+        if self.action in ("update", "partial_update", "destroy"):
+            return [IsAdminUser()]
+        return super().get_permissions()    
     
     def get_queryset(self):
         base_qs = Order.objects.select_related("user", "assigned_to").prefetch_related("items")
@@ -65,7 +72,7 @@ class OrderViewSet(viewsets.ModelViewSet):
         
         with transaction.atomic():
             for item in order.items.all():
-                ProductVariant.objects.filter(id=item.variant_id).update(
+                ProductVarient.objects.filter(id=item.variant_id).update(
                     stock_quantity=F("stock_quantity") + item.quantity
                 )
             order.status = Order.Status.CANCELLED

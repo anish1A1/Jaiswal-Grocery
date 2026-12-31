@@ -1,0 +1,66 @@
+================================================================================
+JAISWAL GROCERY - BACKEND NOTES
+App: catalog
+File: backend/catalog/urls.py
+================================================================================
+
+OVERVIEW
+--------
+This file wires all `catalog` ViewSets (`CategoryViewSet`, `ProductViewSet`, 
+`ProductVarientViewSet`, `ProductImageViewSet`) into RESTful URL routes using 
+Django REST Framework's `DefaultRouter`.
+
+Why use `DefaultRouter` instead of manual `path()` entries?
+Because our views inherit from `viewsets.ModelViewSet`, a single `router.register()` 
+line automatically generates both the list/create URL (`/products/`) and the 
+detail/update/delete URL (`/products/{lookup}/`), plus an interactive DRF API 
+root view when browsing `/api/catalog/` in a browser.
+
+--------------------------------------------------------------------------------
+1. Registered Routes (Assuming mounted under `/api/catalog/` in config/urls.py)
+--------------------------------------------------------------------------------
+- `router.register("categories", CategoryViewSet, basename="category")`:
+  * `GET, POST  /api/catalog/categories/`
+  * `GET, PATCH, DELETE  /api/catalog/categories/{slug}/`
+    (Uses `{slug}` instead of UUID because `lookup_field = "slug"` is set on 
+    `CategoryViewSet`.)
+
+- `router.register("products", ProductViewSet, basename="product")`:
+  * `GET, POST  /api/catalog/products/`
+  * `GET, PATCH, DELETE  /api/catalog/products/{id}/`
+
+- `router.register("variants", ProductVarientViewSet, basename="variant")`:
+  * `GET, POST  /api/catalog/variants/`
+  * `GET, PATCH, DELETE  /api/catalog/variants/{id}/`
+
+- `router.register("images", ProductImageViewSet, basename="product-image")`:
+  * `GET, POST  /api/catalog/images/`
+  * `GET, PATCH, DELETE  /api/catalog/images/{id}/`
+
+--------------------------------------------------------------------------------
+2. Why `basename="..."` Is Passed Explicitly
+--------------------------------------------------------------------------------
+- Normally, DRF guesses the URL route name from a ViewSet's class-level 
+  `queryset = Model.objects.all()` attribute.
+- Because `CategoryViewSet` and `ProductViewSet` override `get_queryset()` 
+  instead of defining a static `queryset` attribute, DRF raises an `AssertionError` 
+  ("`basename` argument not specified") unless you provide `basename` manually.
+- Passing `basename` on all four registrations keeps URL reversing (`reverse("product-list")`, 
+  `reverse("category-detail")`) explicit, consistent, and error-proof.
+
+--------------------------------------------------------------------------------
+3. `urlpatterns = [path("", include(router.urls))]`
+--------------------------------------------------------------------------------
+- Exposes all router-generated endpoints at the root of whatever prefix 
+  `config/urls.py` mounts `catalog.urls` under (e.g., `path("api/catalog/", include("catalog.urls"))`).
+
+--------------------------------------------------------------------------------
+QUICK REMINDERS WHEN REOPENING THIS FILE
+--------------------------------------------------------------------------------
+1. Note the exact URL prefixes for your Next.js Axios calls:
+   - Variants endpoint is `/variants/` (not `/product-variants/`).
+   - Gallery images endpoint is `/images/` (not `/product-images/`).
+2. Trailing slashes: DRF's `DefaultRouter` expects trailing slashes by default 
+   (e.g., `/api/catalog/products/`). Always include the trailing `/` in Next.js 
+   API calls to avoid `301` redirect issues on `POST`/`PATCH` requests.
+================================================================================

@@ -1,0 +1,109 @@
+================================================================================
+JAISWAL GROCERY - BACKEND NOTES
+App: orders
+File: backend/orders/models.py
+================================================================================
+
+OVERVIEW
+--------
+This file defines how customer orders and individual purchased items are stored 
+in the database using two models:
+1. Order     -> The overall checkout receipt (customer, frozen delivery address, 
+                order status, payment method/status, rider assignment, totals).
+2. OrderItem -> Each line item inside that order (frozen product name, pack 
+                size, unit price at checkout, quantity, line total).
+
+Core Design Principle — "Data Snapshotting":
+In e-commerce, prices change, products get renamed, and customers edit or 
+delete their saved addresses later. If `Order` simply pointed to `UserAddress` 
+or read live prices from `ProductVarient`, old receipts and accounting records 
+would silently change. Instead, we copy ("snapshot") all delivery details and 
+item prices onto `Order` and `OrderItem` at the exact moment of checkout.
+
+
+--------------------------------------------------------------------------------
+1. generate_order_number() (Helper Function)
+--------------------------------------------------------------------------------
+Why it exists:
+UUIDs (`8f14e45f-...`) are great for database primary keys, but terrible for 
+customers or shop staff to read over the phone or print on a delivery slip.
+
+How it works:
+- Builds a short, human-readable order code like `JG-311226-A9F2`.
+- Passed as `default=generate_order_number` (note: passed as a function 
+  reference WITHOUT parentheses `()` so Django calls it fresh on every new row).
+- Quick note: `strftime("%d%m%d")` formats Day-Month-Year (e.g., `311226` for 
+  Dec 31, 2026). If you ever want Year-Month-Day sorting (`261231`), change it 
+  to `strftime("%y%m%d")`.
+
+
+--------------------------------------------------------------------------------
+2. Order (Main Order & Checkout Model)
+--------------------------------------------------------------------------------
+Purpose:
+Tracks the entire lifecycle of an order from placement (`pending`) through 
+packing, delivery (`delivered`), or cancellation (`cancelled`).
+
+Key Decisions & Why:
+- `Status`, `PaymentMethod`, `PaymentStatus` (`models.TextChoices`):
+  * Locks statuses and payment modes (`cod`, `qr`, `khata`) to valid choices 
+    so typos never corrupt order filtering or Khata ledger logic.
+- `user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="orders")`:
+  * Uses `settings.AUTH_USER_MODEL` instead of hardcoding `User` (Django best 
+    practice for custom user models).
+  * Uses `models.PROTECT` so a user account with existing orders can never be 
+    hard-deleted by accident (deactivate via `user.is_active = False` instead).
+- Delivery Snapshot Fields (`recipient_name`, `recipient_phone`, `ward_or_area`, 
+  `delivery_address`, `landmark`, `delivery_notes`):
+  * Copied from `UserAddress` (or manual checkout input) when the order is 
+    placed so historical delivery records stay intact even if the customer 
+    later edits or deletes their saved address.
+- Delivery & Lifecycle Tracking (`assigned_to`, `delivered_at`, `cancelled_at`, 
+  `cancellation_reason`):
+  * `assigned_to`: Links to a staff/rider `User` (`on_delete=models.SET_NULL` so 
+    removing a staff member doesn't delete past orders).
+  * `delivered_at` & `cancelled_at`: Exact timestamps recorded automatically 
+    when status changes, useful for delivery speed tracking and audit logs.
+- Financials (`subtotal`, `delivery_fee`, `total_amount`):
+  * Uses `DecimalField(max_digits=10, decimal_places=2)` with `Decimal("0.00")` 
+    defaults (never `FloatField` for money).
+  * Calculated strictly on the backend from live database prices so a user 
+    cannot tamper with prices in browser DevTools.
+- `Meta.ordering = ["-created_at"]` & `Meta.indexes`:
+  * Shows newest orders first by default.
+  * Composite index `models.Index(fields=["user", "status"])` speeds up queries 
+    like "show all pending orders for this customer".
+
+
+--------------------------------------------------------------------------------
+3. OrderItem (Line Items Inside an Order)
+--------------------------------------------------------------------------------
+Purpose:
+Represents each individual product pack size inside an `Order`.
+
+Key Decisions & Why:
+- `order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="items")`:
+  * Allows `order.items.all()` in serializers and views.
+- `variant = models.ForeignKey(ProductVarient, on_delete=models.PROTECT, related_name="order_items")`:
+  * Uses `models.PROTECT` so admins cannot delete a `ProductVarient` that has 
+    already been sold in past orders (instead, hide it with `is_active = False`).
+- Item Snapshot Fields (`product_name`, `pack_label`, `unit_price`, `quantity`, 
+  `line_total`):
+  * Freezes the exact item name, pack size (`"5 kg"`), selling price at the 
+    time of purchase, quantity bought, and `unit_price * quantity`.
+  * Why? If the price of rice goes up next week, last week's order receipt 
+    still shows the exact price the customer actually paid.
+
+
+--------------------------------------------------------------------------------
+QUICK REMINDERS WHEN REOPENING THIS FILE
+--------------------------------------------------------------------------------
+1. Stock deduction & restoration do NOT happen automatically in `models.py`—they 
+   are handled inside atomic transactions (`transaction.atomic()` + 
+   `select_for_update()`) in `orders/serializers.py` and `orders/views.py`.
+2. Never delete a `User` or `ProductVarient` that has orders—`models.PROTECT` 
+   will block deletion with a `ProtectedError`. Always soft-deactivate using 
+   `is_active = False`.
+3. `khata` payment method + `credit` payment status connects directly to the 
+   `ledger` app for tracking customer shop credit balances.
+================================================================================

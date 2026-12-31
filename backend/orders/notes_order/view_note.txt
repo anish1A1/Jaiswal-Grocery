@@ -1,0 +1,160 @@
+================================================================================
+JAISWAL GROCERY - BACKEND NOTES
+App: orders
+File: backend/orders/views.py
+================================================================================
+
+OVERVIEW
+--------
+This file defines `OrderViewSet`, which manages the complete order lifecycle:
+- Customers: Place orders (`POST /api/orders/`), view their own order history 
+  (`GET /api/orders/`), and cancel pending orders (`POST /api/orders/{id}/cancel/`).
+- Staff / Admins: View all orders across all customers, assign delivery riders, 
+  update payment status, advance order status (`PATCH /api/orders/{id}/update_status/`), 
+  and cancel confirmed/packing orders.
+
+--------------------------------------------------------------------------------
+1. ViewSet Configuration (Permissions, Methods & Filtering)
+--------------------------------------------------------------------------------
+- `permission_classes = [IsAuthenticated]`:
+  * Guests cannot place or view orders; every endpoint requires a valid JWT.
+- `http_method_names = ["get", "post", "patch", "head", "options"]`:
+  * Disables `DELETE` (`destroy`) and `PUT` (`update`) so orders can never be 
+    erased from the database (audit/accounting protection—orders are always 
+    cancelled instead of deleted).
+- `filterset_fields`, `search_fields`, `ordering_fields`:
+  * Lets the admin dashboard filter by `?status=pending`, `?payment_method=khata`, 
+    `?assigned_to=<uuid>`, search by `order_number`, `recipient_name`, 
+    `recipient_phone`, or `ward_or_area`, and sort by `created_at` or `total_amount`.
+  * Note: Relies on `DEFAULT_FILTER_BACKENDS` in `settings.py` (or add 
+    `filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]` 
+    explicitly if not set globally).
+
+--------------------------------------------------------------------------------
+2. Why We Overrode `get_permissions(self)`
+--------------------------------------------------------------------------------
+Code:
+    def get_permissions(self):
+        if self.action in ("update", "partial_update", "destroy"):
+            return [IsAdminUser()]
+        return super().get_permissions()
+
+Why we overrode it (Preventing Customer Tampering):
+- Because `http_method_names` allows `"patch"` and the default permission is 
+  `IsAuthenticated`, a regular customer could otherwise send `PATCH /api/orders/{id}/` 
+  and directly edit fields like `status` or `total_amount`.
+- Locking `update`, `partial_update`, and `destroy` to `[IsAdminUser()]` ensures 
+  customers can ONLY modify an order through the safe `/cancel/` endpoint, while 
+  admins retain full edit access.
+
+--------------------------------------------------------------------------------
+3. Why We Overrode `get_queryset(self)`
+--------------------------------------------------------------------------------
+Code:
+    base_qs = Order.objects.select_related("user", "assigned_to").prefetch_related("items")
+    if self.request.user.is_staff:
+        return base_qs
+    return base_qs.filter(user=self.request.user)
+
+Why we overrode it (Security + N+1 Query Prevention):
+1. Data Isolation (Security):
+   * By default, `ModelViewSet` exposes `Order.objects.all()` to anyone who passes 
+     `permission_classes`.
+   * Overriding `get_queryset()` guarantees regular customers ONLY see their own 
+     orders (`user=self.request.user`). If a customer tries to access another 
+     user's order UUID, `self.get_object()` automatically returns `404 Not Found`.
+   * Staff users (`is_staff=True`) receive all orders to manage shop operations.
+2. Query Optimization (N+1 Prevention):
+   * `.select_related("user", "assigned_to")` fetches customer and assigned rider 
+     details in ONE SQL `JOIN`.
+   * `.prefetch_related("items")` loads all `OrderItem` rows for all fetched 
+     orders in ONE extra query instead of running a separate query per order.
+
+--------------------------------------------------------------------------------
+4. Why We Overrode `get_serializer_class(self)`
+--------------------------------------------------------------------------------
+Code:
+    if self.action == "create":
+        return OrderCreateSerializer
+    return OrderReadSerializer
+
+Why we overrode it:
+- DRF's default `ModelViewSet` uses a single `serializer_class` for every action.
+- Because `POST /api/orders/` (`self.action == "create"`) expects checkout cart 
+  input (`items`, `address_id`), while `GET` list/retrieve expects full order 
+  receipt output (`order_number`, `status_display`, `items`), overriding 
+  `get_serializer_class()` dynamically switches serializers based on `self.action`.
+
+--------------------------------------------------------------------------------
+5. Why We Overrode `create(self, request, *args, **kwargs)`
+--------------------------------------------------------------------------------
+Code:
+    serializer = self.get_serializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    order = serializer.save()
+    read_serializer = OrderReadSerializer(order, context={"request": request})
+    return Response(read_serializer.data, status=status.HTTP_201_CREATED)
+
+Why we overrode it:
+- Even when `get_serializer_class()` returns `OrderCreateSerializer` for `create`, 
+  DRF's default `create()` method would return `OrderCreateSerializer(order).data` 
+  in the response—which lacks read-only fields like `order_number`, `subtotal`, 
+  `total_amount`, and nested `items`.
+- Overriding `create()` validates and saves with `OrderCreateSerializer`, then 
+  re-serializes the newly saved `order` with `OrderReadSerializer` so the 
+  frontend gets the complete receipt immediately in the `201 Created` response.
+
+--------------------------------------------------------------------------------
+6. Custom Action: `@action(detail=True, methods=["post"]) def cancel(...)`
+--------------------------------------------------------------------------------
+Endpoint: `POST /api/orders/{id}/cancel/`
+
+Why a custom action instead of `DELETE`:
+Cancelling an order must NOT delete the record—it must preserve the order for 
+history and accounting while safely returning the reserved items back into stock.
+
+How & Why it works:
+1. Business Rule Guards:
+   * Blocks cancelling an already-cancelled order (`status == CANCELLED`).
+   * Customers (`not request.user.is_staff`) can ONLY cancel while `status == PENDING` 
+     (once the shop starts packing or dispatches the rider, only staff can cancel).
+   * Delivered orders (`status == DELIVERED`) can never be cancelled.
+2. Atomic Stock Restoration (`with transaction.atomic():` + `F()` expression):
+   * Loops through `order.items.all()` and runs:
+     `ProductVarient.objects.filter(id=item.variant_id).update(stock_quantity=F("stock_quantity") + item.quantity)`
+   * Why `F("stock_quantity")`? Performs the addition directly inside SQL 
+     (`SET stock_quantity = stock_quantity + 2`) rather than reading into Python 
+     first—preventing race conditions if another customer buys the same item at 
+     that exact millisecond.
+   * Sets `status = CANCELLED`, records `cancelled_at = timezone.now()`, saves 
+     `cancellation_reason`, and updates only those columns (`update_fields=...`).
+
+--------------------------------------------------------------------------------
+7. Custom Action: `@action(detail=True, methods=["patch"], permission_classes=[IsAdminUser]) def update_status(...)`
+--------------------------------------------------------------------------------
+Endpoint: `PATCH /api/orders/{id}/update_status/`
+
+Why a dedicated admin action:
+1. Restricted strictly to staff/admins via `permission_classes=[IsAdminUser]`.
+2. Forces cancellations through `/cancel/` (`if new_status == Order.Status.CANCELLED`) 
+   so an admin cannot accidentally mark an order cancelled here without restoring 
+   stock quantities.
+3. Automatically stamps `delivered_at = timezone.now()` the first time status 
+   becomes `DELIVERED`.
+4. Allows updating `payment_status` (e.g., marking COD/QR as `PAID` once cash/QR 
+   is collected) and assigning/unassigning a delivery rider (`assigned_to_id`).
+
+--------------------------------------------------------------------------------
+QUICK REMINDERS WHEN REOPENING THIS FILE
+--------------------------------------------------------------------------------
+1. Router `basename` rule in `orders/urls.py`:
+   Because `OrderViewSet` defines `get_queryset()` instead of a class-level 
+   `queryset = ...`, register it with `basename` in `orders/urls.py`:
+       router.register("orders", OrderViewSet, basename="order")
+2. Custom `@action` URLs generated automatically by `DefaultRouter`:
+   - `POST /api/orders/{id}/cancel/`
+   - `PATCH /api/orders/{id}/update_status/`
+3. Future Khata (`ledger`) hook: When an order is placed or cancelled with 
+   `payment_method == "khata"`, remember to also record the corresponding debit/credit 
+   ledger entry once the `ledger` app is wired up.
+================================================================================

@@ -1,12 +1,11 @@
 from decimal import Decimal
+from django.conf import settings
 from django.db import transaction
-from django.db import transaction
-from django.db.models import F
 from rest_framework import serializers
 from authentication.models import UserAddress
 from catalog.models import ProductVarient
 from .models import Order, OrderItem
-from django.conf import settings
+
 
 
 class OrderItemReadSerializer(serializers.ModelSerializer):
@@ -26,7 +25,7 @@ class OrderReadSerializer(serializers.ModelSerializer):
     items = OrderItemReadSerializer(many=True, read_only=True)
     status_display = serializers.CharField(source="get_status_display", read_only=True)
     payment_method_display = serializers.CharField(source="get_payment_method_display", read_only=True)
-    assigned_to_name = serializers.CharField(source="assigned_to.get_full_name", read_only=True)
+    assigned_to_name = serializers.CharField(source="assigned_to.full_name", read_only=True, default=None)
     
     class Meta:
         model = Order
@@ -191,7 +190,7 @@ class OrderCreateSerializer(serializers.Serializer):
             
             payment_status = (
                 # if payment is done in credit i.e. khata, then we mark the payment status as PAID, else UNPAID for COD / QR.
-                Order.PaymentStatus.PAID
+                Order.PaymentStatus.CREDIT
                 if validated_data.get("payment_method") == Order.PaymentMethod.KHATA
                 else Order.PaymentStatus.UNPAID
             )

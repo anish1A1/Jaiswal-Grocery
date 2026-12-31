@@ -1,0 +1,173 @@
+================================================================================
+JAISWAL GROCERY - BACKEND NOTES
+App: orders
+File: backend/orders/serializers.py
+================================================================================
+
+OVERVIEW
+--------
+This file handles two completely separate jobs for orders:
+1. READING Orders (`OrderReadSerializer` + `OrderItemReadSerializer`):
+   Formats complete order receipts (including human-readable status/payment 
+   labels, rider info, and nested line items) when sending data TO Next.js.
+2. CREATING Orders (`OrderCreateSerializer` + `CartItemInputSerializer`):
+   Validates the customer's cart, locks inventory rows so two customers cannot 
+   buy the last item at the exact same millisecond, deducts stock, calculates 
+   prices & delivery fees strictly on the backend, and snapshots the receipt.
+
+Why separate Read and Write serializers?
+Because the frontend only sends minimal checkout data (`[{variant_id, quantity}]` 
++ `address_id`), while the response needs to return generated totals, order 
+numbers, and frozen item names. `OrderViewSet.create()` uses 
+`OrderCreateSerializer` to validate and save, then hands the saved `Order` 
+instance to `OrderReadSerializer` for the `201 Created` JSON response.
+
+
+--------------------------------------------------------------------------------
+1. OrderItemReadSerializer & OrderReadSerializer (Output Formatting)
+--------------------------------------------------------------------------------
+Why they exist:
+Convert `Order` and its related `OrderItem` rows into a clean, frontend-ready 
+JSON receipt without making Next.js format raw choice keys or fetch items 
+separately.
+
+Key Decisions & Why:
+- `items = OrderItemReadSerializer(many=True, read_only=True)`:
+  * Uses `related_name="items"` on `OrderItem.order` to nest all purchased line 
+    items directly inside the order object.
+- `status_display = serializers.CharField(source="get_status_display", read_only=True)`:
+  * Django automatically creates a `get_<field>_display()` method on any model 
+    field using `choices`.
+  * Example: `status` is `"out_for_delivery"`, while `status_display` returns 
+    `"Out for Delivery"` so the UI can display it directly.
+- `payment_method_display = serializers.CharField(source="get_payment_method_display", read_only=True)`:
+  * Turns `"cod"` into `"Cash on Delivery"` and `"khata"` into `"Shop Credit (Khata)"`.
+- `assigned_to_name`:
+  * Uses `default=None` so unassigned orders return `null` cleanly instead of 
+    throwing a lookup error.
+  * IMPORTANT REMINDER: Change `source="assigned_to.get_full_name"` to 
+    `source="assigned_to.full_name"` because our custom `User` model stores 
+    `full_name` as a field (not Django's default `get_full_name()` method).
+
+
+--------------------------------------------------------------------------------
+2. CartItemInputSerializer & OrderCreateSerializer.validate() (Checkout Checks)
+--------------------------------------------------------------------------------
+Why CartItemInputSerializer exists:
+Validates every individual entry inside the incoming `items` cart list:
+- `variant_id = serializers.UUIDField()`: Ensures a valid UUID format.
+- `quantity = serializers.IntegerField(min_value=1, max_value=100)`:
+  * `min_value=1`: Critical security check—prevents a malicious user from sending 
+    `quantity: -5`, which would otherwise ADD stock and reduce the total!
+  * `max_value=100`: Prevents absurd bulk spam in a single cart line.
+- `allow_empty=False` on `items`: Blocks submitting an empty cart `[]`.
+
+How `OrderCreateSerializer.validate(self, attrs)` works:
+Supports TWO checkout modes seamlessly:
+Case A — Using a saved address (`address_id` is sent):
+  1. Queries `UserAddress.objects.filter(id=address_id, user=user).first()`.
+     * Filtering by BOTH `id` AND `user=user` prevents a user from guessing or 
+       using another customer's `address_id` UUID.
+  2. Copies `recipient_name`, `recipient_phone`, `ward_or_area`, 
+     `street_address`, and `landmark` from `saved_address` into `attrs` (while 
+     letting any manual override typed at checkout take priority via `or`).
+Case B — Entering a one-time manual address (`address_id` is NOT sent):
+  1. Requires `delivery_address` to be non-empty.
+  2. Falls back to `user.full_name` and `user.phone` if recipient details were 
+     left blank.
+
+
+--------------------------------------------------------------------------------
+3. OrderCreateSerializer.create() — Deep Dive (Step by Step)
+--------------------------------------------------------------------------------
+This is the most critical method in the backend. Here is WHY every block is 
+written the way it is:
+
+STEP 1: Clean up `validated_data` & Merge Duplicate Cart Items
+- `raw_items = validated_data.pop("items")` and `validated_data.pop("address_id", None)`:
+  * `Order` does not have `items` or `address_id` columns, so we remove them 
+    before calling `Order.objects.create(...)`.
+- `merged_quantities`:
+  * If the frontend sends the same `variant_id` twice (e.g., qty `2` and qty `3`), 
+    merging them into `{vid: 5}` avoids duplicate `OrderItem` rows and ensures 
+    stock is checked against the real combined quantity (`5`).
+
+STEP 2: `with transaction.atomic():` (All-or-Nothing Safety)
+- Wraps all database reads and writes inside a single atomic transaction.
+- If ANY error happens halfway through (e.g., item #3 is out of stock after 
+  items #1 and #2 were already decremented), PostgreSQL/SQLite automatically 
+  rolls back EVERYTHING so stock is never deducted for a failed order.
+
+STEP 3: `select_for_update()` + `.order_by("id")` (Concurrency & Deadlock Protection)
+- Why `select_for_update()`?
+  * Suppose only 1 bag of Basmati Rice is left (`stock_quantity = 1`), and two 
+    customers click "Place Order" at the exact same millisecond.
+  * Without row locking, both requests read `stock_quantity = 1`, both pass 
+    `if stock < qty`, and stock drops to `-1` (overselling!).
+  * `select_for_update()` locks those `ProductVarient` rows in the database 
+    until the `with transaction.atomic():` block finishes. The second request 
+    waits a few milliseconds, sees `stock_quantity = 0`, and cleanly receives 
+    an "Insufficient stock" error.
+- Why `.order_by("id")`?
+  * Prevents **Database Deadlocks**. If Request A locks Variant 1 then waits 
+    for Variant 2, while Request B locks Variant 2 then waits for Variant 1, 
+    both freeze forever. Always locking rows in deterministic ascending UUID 
+    order (`.order_by("id")`) guarantees deadlocks cannot happen.
+- Why `.filter(id__in=..., is_active=True, product__is_active=True)`?
+  * Blocks checkout if either the specific pack size OR its parent product was 
+    deactivated while sitting in the customer's browser `localStorage` cart.
+
+STEP 4: Verify All Items Exist, Check Stock & Build Snapshots
+- `varient_map = {var.id: var for var in variants}`:
+  * Builds a fast dictionary lookup (`O(1)`) by UUID.
+- `if len(varient_map) != len(merged_quantities):`
+  * If the cart had 3 distinct variants, but the DB only returned 2 active ones, 
+    at least 1 item was deleted or deactivated—fail immediately.
+- Inside the loop:
+  * Checks `if variant.stock_quantity < qty:` -> raises `ValidationError` showing 
+    exact available quantity.
+  * Calculates `line_total = variant.selling_price * qty` using LIVE backend 
+    prices (never trust prices from the client).
+  * Decrements `variant.stock_quantity -= qty` in Python memory and appends to 
+    `variants_to_update`.
+  * Creates unsaved `OrderItem(...)` instances in memory with frozen snapshots 
+    (`product_name`, `pack_label`, `unit_price`, `quantity`, `line_total`).
+
+STEP 5: Bulk Database Writes & Payment/Delivery Logic
+- `ProductVarient.objects.bulk_update(variants_to_update, ["stock_quantity"])`:
+  * Updates stock for ALL purchased variants in ONE single SQL `UPDATE` query 
+    instead of running 1 query per item.
+- Delivery fee logic:
+  * Reads `FREE_DELIVERY_MIN_AMOUNT` (default `500.00`) and `STANDARD_DELIVERY_FEE` 
+    (default `50.00`) from `settings.py` using `getattr` so business rules can 
+    be adjusted in settings without touching serializer code.
+- Payment status logic:
+  * Sets `Order.PaymentStatus.CREDIT` ("Added to Khata") when `payment_method == KHATA`, 
+    and `Order.PaymentStatus.UNPAID` for `COD` or `QR`.
+- `Order.objects.create(...)`: Inserts the `Order` row.
+- Assigns `order_item.order = order` to each in-memory `OrderItem`, then runs 
+  `OrderItem.objects.bulk_create(order_items_to_create)` to insert all line items 
+  in ONE single SQL `INSERT` query.
+
+--------------------------------------------------------------------------------
+QUERY PERFORMANCE SUMMARY
+--------------------------------------------------------------------------------
+Whether a customer orders 1 item or 30 items, `create()` executes a fixed 4 to 5 
+SQL queries total:
+1. (Optional) 1 SELECT on `UserAddress` if `address_id` was provided
+2. 1 SELECT ... FOR UPDATE on `ProductVarient` joined with `Product`
+3. 1 batched `bulk_update` on `ProductVarient.stock_quantity`
+4. 1 INSERT into `Order`
+5. 1 batched `bulk_create` into `OrderItem`
+
+--------------------------------------------------------------------------------
+QUICK REMINDERS WHEN REOPENING THIS FILE
+--------------------------------------------------------------------------------
+1. Remember to fix `assigned_to.get_full_name` -> `assigned_to.full_name` in 
+   `OrderReadSerializer`.
+2. Notice `select_for_update()` works properly in PostgreSQL (and MySQL/InnoDB), 
+   while SQLite locks the entire database file on writes—so production MUST use 
+   PostgreSQL for true row-level concurrency.
+3. This serializer deducts stock on order creation; restoring stock on order 
+   cancellation is handled inside `orders/views.py`.
+================================================================================
