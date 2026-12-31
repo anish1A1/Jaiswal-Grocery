@@ -1,0 +1,137 @@
+================================================================================
+JAISWAL GROCERY - BACKEND NOTES
+App: authentication
+File: backend/authentication/serializers.py
+================================================================================
+
+OVERVIEW
+--------
+This file handles all input validation, phone normalization, password checks, 
+JWT token packaging, and JSON formatting for user registration, login, profile 
+updates, password changes, and saved delivery addresses.
+
+Important Pattern Used:
+`User = get_user_model()` is used instead of importing `User` directly so the 
+code always points to whatever model is set in `settings.AUTH_USER_MODEL`.
+
+
+--------------------------------------------------------------------------------
+1. normalize_phone(value) (Helper Function)
+--------------------------------------------------------------------------------
+Why it exists:
+Users might type "+977-9812345678", "977 9812345678", or "9812345678". If stored 
+in different formats, login lookups and uniqueness checks would break.
+
+How it works:
+1. `re.sub(r"\D", "", value or "")`: Strips all non-digit characters (+, -, spaces).
+2. If it starts with "977" and has 13 digits, strips the "977" Nepal country code.
+3. Enforces that the final result is strictly 10 digits starting with "9" 
+   (standard Nepali mobile format: 98XXXXXXXX / 97XXXXXXXX).
+4. Raises `serializers.ValidationError` immediately if invalid.
+
+
+--------------------------------------------------------------------------------
+2. UserSerializer (Profile Read & Update)
+--------------------------------------------------------------------------------
+Purpose:
+Used to return safe user profile data (inside register/login responses and on 
+the `/profile/` endpoint) and allow updating `full_name` and `address`.
+
+Key Details:
+- `read_only_fields = ["id", "phone", "is_staff", "created_at"]`:
+  * Prevents users from changing their login `phone` number via profile edit.
+  * Prevents privilege escalation (a user sending `"is_staff": true` in a PATCH 
+    request will be safely ignored).
+  * Never includes `password` in `fields`.
+
+
+--------------------------------------------------------------------------------
+3. RegisterSerializer (Account Creation + Auto-Login)
+--------------------------------------------------------------------------------
+Purpose:
+Validates new user signup data, creates the account, and returns JWT tokens 
+immediately so the frontend doesn't have to make a second login API call.
+
+Step-by-Step Flow:
+1. Field Definitions:
+   * `password` and `confirm_password` are `write_only=True` so they are accepted 
+     in POST requests but NEVER serialized back in JSON responses.
+   * `extra_kwargs` makes `address` optional during signup.
+2. `validate_phone(self, value)`:
+   * Calls `normalize_phone(value)` and checks `User.objects.filter(phone=cleaned).exists()`.
+3. `validate(self, attrs)`:
+   * Checks `password == confirm_password`.
+   * Runs Django's built-in `validate_password(attrs["password"])` (enforces 
+     min length, blocks common/numeric passwords configured in `settings.py`).
+4. `create(self, validated_data)`:
+   * Removes `confirm_password` (since it's not a field on the `User` model).
+   * Calls `User.objects.create_user(...)` so the password is properly hashed.
+5. `to_representation(self, instance)`:
+   * Overrides the default response output after `.save()`.
+   * Generates a `RefreshToken.for_user(instance)` and returns:
+     `{"user": {...}, "tokens": {"refresh": "...", "access": "..."}}`.
+
+
+--------------------------------------------------------------------------------
+4. CustomTokenObtainPairSerializer (Phone Login)
+--------------------------------------------------------------------------------
+Purpose:
+Subclasses SimpleJWT's `TokenObtainPairSerializer` so login accepts any valid 
+phone format and returns the EXACT same JSON structure as `RegisterSerializer`.
+
+How it works:
+1. Grabs `self.username_field` (which resolves to `"phone"` from `User.USERNAME_FIELD`).
+2. Normalizes `attrs["phone"]` via `normalize_phone()` BEFORE authentication runs.
+3. Calls `data = super().validate(attrs)` which verifies credentials, sets 
+   `self.user`, and generates `refresh` and `access` tokens.
+4. Packages `UserSerializer(self.user).data` alongside `tokens` in the response.
+
+
+--------------------------------------------------------------------------------
+5. ChangePasswordSerializer
+--------------------------------------------------------------------------------
+Purpose:
+Validates password changes for an already logged-in user (`serializers.Serializer` 
+is used instead of `ModelSerializer` because we aren't mapping directly to fields).
+
+Key Details:
+- `validate_old_password`: Accesses the logged-in user via `self.context["request"].user` 
+  and verifies the current password using `user.check_password(value)`.
+- `validate_new_password`: Passes `self.context["request"].user` into 
+  `validate_password(value, user)` so Django also blocks passwords too similar 
+  to the user's own name or phone number.
+- Note: Actual `user.set_password()` and `user.save()` happen in the view.
+
+
+--------------------------------------------------------------------------------
+6. UserAddressSerializer (Saved Addresses + Single Default Rule)
+--------------------------------------------------------------------------------
+Purpose:
+Handles CRUD for customer delivery addresses while guaranteeing a user has at 
+most ONE default address (`is_default=True`) at any time.
+
+Key Details:
+- `validate_recipient_phone`: Normalizes delivery recipient phone with `normalize_phone()`.
+- `create(self, validated_data)`:
+  * Grabs `user = self.context["request"].user` (never trust `user` from request JSON).
+  * Wrapped in `with transaction.atomic():` so database updates happen all-or-nothing.
+  * If this is the user's very first address, forces `is_default = True`.
+  * If `is_default=True` is sent, resets all existing default addresses for that 
+    user to `is_default=False` before creating the new one.
+- `update(self, instance, validated_data)`:
+  * Inside `transaction.atomic()`, if `is_default=True`, sets `is_default=False` 
+    on all OTHER addresses of that user (`.exclude(pk=instance.pk)`) before saving.
+
+
+--------------------------------------------------------------------------------
+QUICK REMINDERS WHEN REOPENING THIS FILE
+--------------------------------------------------------------------------------
+1. Any serializer using `self.context["request"]` (like `ChangePasswordSerializer` 
+   and `UserAddressSerializer`) requires the view to pass `context={"request": request}` 
+   (DRF GenericAPIView / ModelViewSet does this automatically).
+2. Both Register and Login return the identical shape:
+       { "user": { ... }, "tokens": { "refresh": "...", "access": "..." } }
+   so the frontend Zustand auth store can use a single `setAuth(data)` handler.
+3. `UserSerializer` does NOT have an ImageField right now; if you add an avatar 
+   later, pass `context=self.context` into `UserSerializer(instance, context=self.context)`.
+================================================================================

@@ -1,0 +1,105 @@
+================================================================================
+JAISWAL GROCERY - BACKEND NOTES
+App: authentication
+File: backend/authentication/views.py
+================================================================================
+
+OVERVIEW
+--------
+This file defines all HTTP API endpoints for customer authentication, account 
+management, and saved delivery addresses. Public endpoints (register/login) use 
+`AllowAny`, while all profile, password, logout, and address routes require a 
+valid JWT access token (`IsAuthenticated`).
+
+
+--------------------------------------------------------------------------------
+1. RegisterView (POST /api/auth/register/)
+--------------------------------------------------------------------------------
+- Inherits from `generics.CreateAPIView` (handles POST creation automatically).
+- Uses `RegisterSerializer` which creates the user and returns:
+  `{ "user": {...}, "tokens": { "refresh": "...", "access": "..." } }`.
+- `permission_classes = [AllowAny]` overrides any global `IsAuthenticated` 
+  default in `settings.py` so new customers can sign up without a token.
+
+
+--------------------------------------------------------------------------------
+2. LoginView (POST /api/auth/login/)
+--------------------------------------------------------------------------------
+- Subclasses SimpleJWT's `TokenObtainPairView` and swaps in 
+  `CustomTokenObtainPairSerializer`.
+- Normalizes the phone input and returns the EXACT same `{ user, tokens }` JSON 
+  shape as `RegisterView`, allowing the frontend auth store to use one unified 
+  login/register handler.
+- `permission_classes = [AllowAny]`.
+
+
+--------------------------------------------------------------------------------
+3. LogoutView (POST /api/auth/logout/)
+--------------------------------------------------------------------------------
+Why it exists:
+JWTs are stateless, meaning an access token stays valid until it expires. 
+To truly log a user out, the backend must invalidate their `refresh` token so it 
+cannot be used to generate new access tokens.
+
+How it works:
+1. Requires `IsAuthenticated` (must send valid `Authorization: Bearer <access>`).
+2. Reads `"refresh"` from `request.data`.
+3. Wraps it in `RefreshToken(refresh_token)` and calls `token.blacklist()`.
+4. Requires `"rest_framework_simplejwt.token_blacklist"` in `INSTALLED_APPS` 
+   (and its migrations run) to store blacklisted tokens in the database.
+5. Catches invalid/expired tokens cleanly and returns `400 Bad Request` instead 
+   of crashing with a 500 error.
+
+
+--------------------------------------------------------------------------------
+4. ProfileView (GET, PATCH /api/auth/profile/)
+--------------------------------------------------------------------------------
+- Inherits from `generics.RetrieveUpdateAPIView` for viewing and updating a 
+  single object.
+- `http_method_names = ["get", "patch", "head", "options"]`: Disables `PUT` 
+  so clients only send partial updates (`PATCH`) without needing all fields.
+- `get_object(self)` returns `self.request.user` directly—meaning no `<id>` is 
+  needed in the URL (`/api/auth/profile/` always fetches the logged-in user).
+
+
+--------------------------------------------------------------------------------
+5. ChangePasswordView (POST /api/auth/change-password/)
+--------------------------------------------------------------------------------
+- Inherits from `APIView` because changing a password is a custom action rather 
+  than standard model CRUD.
+- Passes `context={"request": request}` into `ChangePasswordSerializer` so the 
+  serializer can verify `old_password` against `request.user`.
+- Calls `request.user.set_password(...)` to hash the new password and saves 
+  ONLY the password column (`update_fields=["password"]`) for efficiency and 
+  safety.
+
+
+--------------------------------------------------------------------------------
+6. UserAddressViewSet (CRUD /api/auth/addresses/)
+--------------------------------------------------------------------------------
+- Inherits from `viewsets.ModelViewSet` (provides list, create, retrieve, 
+  partial_update, destroy via DRF router).
+- `http_method_names` disables `PUT` in favor of `PATCH` for partial edits.
+- `get_queryset(self)` returns `UserAddress.objects.filter(user=self.request.user)`:
+  * Critical security rule: Users can ONLY ever see, edit, or delete their OWN 
+    addresses (attempting to access another user's address UUID returns 404).
+- `perform_destroy(self, instance)` (Auto-Reassign Default Address):
+  * Checks if the deleted address had `is_default = True`.
+  * Deletes the address (`instance.delete()`).
+  * If it was the default, automatically promotes the user's next remaining 
+    address (`first()`, ordered by `-created_at` from `Meta.ordering`) to 
+    `is_default = True` so the user never gets stuck without a default address.
+
+
+--------------------------------------------------------------------------------
+QUICK REMINDERS WHEN REOPENING THIS FILE
+--------------------------------------------------------------------------------
+1. Notice `UserAddressViewSet` defines `get_queryset()` instead of a class-level 
+   `queryset = ...`, so in `urls.py` it MUST be registered with `basename`:
+       router.register("addresses", UserAddressViewSet, basename="user-address")
+2. Token Refresh endpoint (`POST /api/auth/token/refresh/`) is usually wired 
+   directly in `authentication/urls.py` using SimpleJWT's built-in 
+   `TokenRefreshView`.
+3. `from django.shortcuts import render` on line 1 is unused boilerplate and can 
+   be safely removed anytime.
+================================================================================

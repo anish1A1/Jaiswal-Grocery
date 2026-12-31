@@ -1,0 +1,106 @@
+================================================================================
+JAISWAL GROCERY - BACKEND NOTES
+App: authentication
+File: backend/authentication/models.py
+================================================================================
+
+OVERVIEW
+--------
+This file defines how users and their saved delivery addresses are stored in the 
+database. Instead of Django's default username/email login, Jaiswal Grocery uses 
+a 10-digit phone number as the primary login identifier.
+
+
+--------------------------------------------------------------------------------
+1. UserManager (Custom Model Manager)
+--------------------------------------------------------------------------------
+Why it exists:
+When you replace Django's default User model with a custom one (using phone 
+instead of username), Django no longer knows how to create regular users or 
+superusers via `User.objects.create_user()` or `python manage.py createsuperuser`.
+`BaseUserManager` provides the helper methods to build and save those accounts.
+
+Key Methods:
+- create_user(phone, full_name, password=None, **extra_fields):
+  * Validates that `phone` is provided.
+  * Instantiates the User model (`self.model(...)`).
+  * Hashes the raw password securely using `user.set_password(password)` 
+    (NEVER save raw passwords directly).
+  * Saves to the active database (`using=self._db`).
+
+- create_superuser(phone, full_name, password=None, **extra_fields):
+  * Used when running `python manage.py createsuperuser` in the terminal.
+  * Automatically sets `is_staff = True` (allows access to Django Admin) and 
+    `is_superuser = True` (grants all permissions).
+  * Delegates actual creation to `self.create_user(...)`.
+
+
+--------------------------------------------------------------------------------
+2. User (Custom User Model)
+--------------------------------------------------------------------------------
+Why it exists:
+Inherits from `AbstractBaseUser` (gives password hashing, last_login, and core 
+auth plumbing without unwanted default fields like username/first_name/last_name) 
+and `PermissionsMixin` (adds `is_superuser`, `groups`, and `user_permissions` so 
+Django Admin and permission checks work out of the box).
+
+Important Fields:
+- id: UUID primary key instead of auto-incrementing integers (1, 2, 3). Prevents 
+  users/attackers from guessing total user count or enumerating API IDs.
+- phone: `max_length=10, unique=True`. Acts as the unique login ID.
+- full_name: Customer's full name.
+- address: Optional quick-reference text address on the user profile.
+- is_active: Soft-disable flag. If False, the user cannot log in (safer than 
+  deleting accounts tied to past orders).
+- is_staff: Grants access to Django Admin and staff-only API actions (like 
+  managing products/categories).
+- created_at: Automatically records registration timestamp.
+
+Critical Class Attributes:
+- objects = UserManager(): Connects our custom manager to `User.objects`.
+- USERNAME_FIELD = "phone": Tells Django & SimpleJWT that `phone` is the unique 
+  identifier used for authentication.
+- REQUIRED_FIELDS = ["full_name"]: Extra fields prompted when running 
+  `createsuperuser` in the terminal (do NOT include `phone` or `password` here).
+
+Reminder for settings.py:
+Because we use a custom User model, `settings.py` MUST always have:
+    AUTH_USER_MODEL = "authentication.User"
+
+
+--------------------------------------------------------------------------------
+3. UserAddress (Saved Delivery Addresses)
+--------------------------------------------------------------------------------
+Why it exists:
+Allows a customer to save multiple delivery locations (Home, Office, Hostel, 
+etc.) and pick one at checkout without re-typing details every time.
+
+Important Fields:
+- id: UUID primary key.
+- user: `ForeignKey(User, on_delete=models.CASCADE, related_name="addresses")`.
+  * `CASCADE`: If a user is deleted, their saved addresses are deleted too.
+  * `related_name="addresses"`: Lets you fetch all addresses of a user in Python 
+    via `user.addresses.all()`.
+- label: Tag like "Home" or "Work" (defaults to "Home").
+- recipient_name & recipient_phone: Who receives the delivery (useful if ordering 
+  for family/friends; `max_length=15` allows +977 or formatted numbers).
+- ward_or_area: Local area identifier (e.g., "Dharan-9, Putali Line").
+- street_address: Detailed house/street instructions.
+- landmark: Optional nearby landmark for the delivery rider.
+- is_default: Marks the customer's primary address so checkout pre-selects it.
+
+Meta Class:
+- ordering = ["-is_default", "-created_at"]:
+  * Always sorts the default address (`is_default=True`) to the very top, 
+    followed by the most recently added addresses.
+
+
+--------------------------------------------------------------------------------
+QUICK REMINDERS WHEN REOPENING THIS FILE
+--------------------------------------------------------------------------------
+1. Never change `AUTH_USER_MODEL` after initial migrations without resetting DB.
+2. Always reference this model in other apps (like `orders`) using 
+   `settings.AUTH_USER_MODEL` (or `get_user_model()`), not a hardcoded import.
+3. Phone normalization (stripping +977, spaces, leading 0) happens in 
+   serializers/utils before saving or logging in so `phone` always stays 10 digits.
+================================================================================
