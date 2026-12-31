@@ -1,6 +1,284 @@
 
+
+
+How Your Cart & Orders Will Use This Later
+
+In your Zustand cart and orders app, store variant_id (not product_id) alongside quantity. That way, ordering "Jeera Masino Rice - 5 kg" deducts stock from the exact 5 kg variant and snapshots its exact price.
+
+
+
 we added in settings 
 "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 20,
 
 (Note: With PageNumberPagination, your list endpoints like /api/catalog/products/ will return { "count": ..., "next": ..., "previous": ..., "results": [...] }—keep this in mind when wiring up TanStack Query in Next.js).
+
+
+
+================================================================================
+JAISWAL GROCERY - HOW THE BACKEND WORKS (PHASE 1 OF 2)
+Scope: System Architecture, Customer Identity & Storefront Catalog Flow
+================================================================================
+
+1. BIG PICTURE: HOW REQUESTS MOVE THROUGH THE BACKEND
+--------------------------------------------------------------------------------
+The backend is a stateless REST API built with Django and Django REST Framework 
+(DRF) that serves two types of users from the exact same endpoints:
+- Customers / Guests: Browse the catalog without logging in, then sign up or 
+  log in with their mobile number to save addresses, place orders, and track 
+  order status.
+- Shop Staff / Admins (`is_staff = True`): Manage categories, products, pack 
+  sizes, stock levels, payment statuses, and delivery rider assignments.
+
+Every request follows a strict 4-step pipeline:
+1. URL Routing (`urls.py`): Matches the incoming endpoint and HTTP method.
+2. Authentication & Permissions: Checks the `Authorization: Bearer <access_token>` 
+   header to identify who is making the request and whether they are allowed.
+3. Queryset Scoping (`get_queryset`): Filters what records that specific user 
+   is allowed to see (e.g., hiding inactive products from shoppers, or isolating 
+   a customer's saved addresses and orders from other customers).
+4. Serialization & Database Execution: Validates incoming data, enforces 
+   business rules, executes optimized SQL queries, and returns standardized JSON.
+
+--------------------------------------------------------------------------------
+2. IDENTITY, AUTHENTICATION & SESSION LIFECYCLE (`authentication` app)
+--------------------------------------------------------------------------------
+A. Phone-First Identity:
+   - Customers do not use usernames or emails. A 10-digit Nepali mobile number 
+     (`98XXXXXXXX` / `97XXXXXXXX`) is the sole login identifier.
+   - Regardless of how a user types their phone number (`+977-98...`, `977 98...`, 
+     or `98...`), the backend strips country codes and symbols into a clean 
+     10-digit string before saving or authenticating so duplicates cannot happen.
+
+B. Registration & Login Flow (Stateless JWTs):
+   - When a customer registers or logs in, the backend verifies their credentials 
+     and immediately issues TWO JSON Web Tokens (JWTs) alongside their profile:
+     1. Access Token (short-lived): Sent in the `Authorization` header on every 
+        protected request so the server knows who the user is without querying 
+        a session table.
+     2. Refresh Token (long-lived): Used by the frontend's HTTP interceptor to 
+        silently request a new Access Token whenever the old one expires (`401`).
+   - Both Register and Login return the exact same JSON structure (`{ user, tokens }`), 
+     so the frontend handles both with a single login state function.
+
+C. True Logout via Token Blacklisting:
+   - Because Access Tokens are stateless, logging out requires invalidating the 
+     Refresh Token on the server.
+   - When a user logs out, their Refresh Token is added to a database blacklist 
+     so it can never be reused to generate new Access Tokens.
+
+D. Address Book & Single-Default Guarantee:
+   - Customers can store multiple delivery addresses (Home, Office, Hostel) with 
+     local Dharan ward/area details and landmarks.
+   - Data isolation ensures users can only read, edit, or delete their own 
+     addresses.
+   - Business rule: A customer can have at most ONE default address (`is_default=True`) 
+     at any time. Creating or setting a new default automatically unsets the 
+     previous default; deleting the default automatically promotes the next most 
+     recent address.
+
+--------------------------------------------------------------------------------
+3. STOREFRONT CATALOG & INVENTORY STRUCTURE (`catalog` app)
+--------------------------------------------------------------------------------
+A. Two-Tier Product Hierarchy (Product vs. Pack Variant):
+   - A `Product` holds shared information (brand, title, description, category, 
+     main thumbnail, and extra gallery images).
+   - A `ProductVarient` represents each purchasable pack size (`500 g`, `1 kg`, 
+     `5 kg`) with its own SKU, MRP, selling price, and live stock count.
+   - Why this matters: Customers can switch pack sizes on a single product card, 
+     and going out of stock on a `5 kg` bag does not hide the `1 kg` bag.
+
+B. Role-Based Visibility & Public Browsing:
+   - Reading (`GET`) categories and products is completely public so shoppers 
+     can browse before creating an account.
+   - Writing (`POST`, `PATCH`, `DELETE`) is locked strictly to staff accounts.
+   - Shoppers only ever see active categories, active products, and active pack 
+     variants (`is_active=True`), whereas staff users can view inactive items to 
+     edit or reactivate them.
+
+C. How Product Creation & Storefront Loading Work:
+   - Admin Creation Flow (Two-Step): Because product thumbnails require binary 
+     file uploads (`multipart/form-data`), the admin panel creates the parent 
+     `Product` first, then attaches individual pack variants (`SKU`, prices, 
+     initial stock) and extra gallery photos via separate JSON/form requests.
+   - Storefront Read Flow (Single Nested Payload): When the frontend requests the 
+     product list or filters by category slug, brand, or search keyword (including 
+     searching by SKU), the backend joins categories and pre-loads active variants 
+     and gallery images in bulk—returning everything in one nested JSON response 
+     without triggering slow per-product database queries.
+
+D. Data Integrity Safeguards:
+   - Products and variants tied to historical orders are never hard-deleted; 
+     they are hidden via `is_active=False` so past order receipts remain intact.
+   - Both the API layer and the database itself block duplicate pack sizes on 
+     the same product and prevent a selling price from ever exceeding MRP.
+================================================================================
+
+================================================================================
+JAISWAL GROCERY - HOW THE BACKEND WORKS (PHASE 2 OF 2)
+Scope: Checkout Engine, Concurrency, Order Lifecycle, Cancellations & Khata
+================================================================================
+
+4. CHECKOUT & ORDER CREATION ENGINE (`orders` app)
+--------------------------------------------------------------------------------
+A. Zero-Trust Pricing & Cart Validation:
+   - When a customer places an order, the frontend ONLY sends `variant_id`s, 
+     quantities, payment method, and either a saved `address_id` or manual 
+     delivery address.
+   - The backend NEVER trusts prices, product names, or totals sent by the 
+     browser. Instead, it fetches live `selling_price` and product details 
+     directly from the database, merges any duplicate variant lines in the 
+     cart, and calculates `subtotal`, `delivery_fee` (free above the minimum 
+     threshold), and `total_amount` on the server.
+   - If a customer passes a saved `address_id`, the backend verifies that the 
+     address actually belongs to `request.user` before copying it.
+
+B. Concurrency Control & Preventing Overselling (Row Locking):
+   - Problem: If only 1 pack of an item is left in stock and two customers click 
+     "Place Order" at the exact same millisecond, reading stock simultaneously 
+     would let both orders succeed and leave negative inventory.
+   - How the backend solves it:
+     1. Everything runs inside an all-or-nothing atomic database transaction: 
+        if any item in the cart fails validation or lacks stock, the entire 
+        checkout rolls back so zero stock is deducted.
+     2. The backend locks the requested `ProductVarient` rows in the database 
+        for the duration of the transaction. Any concurrent checkout for the 
+        same item waits in line for a few milliseconds until the first transaction 
+        commits, then reads the updated stock count.
+     3. Rows are always locked in ascending UUID order so two overlapping carts 
+        can never cause a database deadlock.
+   - Once validated, stock quantities are deducted and all `OrderItem` rows are 
+     inserted using bulk database operations (keeping checkout to a fixed ~4-5 
+     SQL queries regardless of whether the cart has 1 item or 30).
+
+C. Historical Data Snapshotting (Frozen Receipts):
+   - Prices change, items get renamed, and customers edit or delete their 
+     saved addresses over time.
+   - At checkout, the backend copies ("snapshots") the recipient name, phone, 
+     delivery address, product name, pack label, and unit price directly onto 
+     the `Order` and `OrderItem` records.
+   - Because of this, past order receipts and shop accounting records stay 
+     permanently accurate even if catalog prices or saved addresses change later.
+
+D. Separate Write vs. Read Response Flow:
+   - Checkout accepts minimal cart input (`OrderCreateSerializer`), saves the 
+     order, and immediately re-formats the saved order through `OrderReadSerializer` 
+     so the frontend receives the generated `JG-DDMMYY-XXXX` order number, 
+     calculated totals, and itemized receipt in a single `201 Created` response.
+
+--------------------------------------------------------------------------------
+5. ORDER LIFECYCLE, PERMISSIONS & FULFILLMENT FLOW
+--------------------------------------------------------------------------------
+A. Role-Based Access & Tamper Protection:
+   - Customers only see their own orders; staff users (`is_staff=True`) see 
+     all orders across the shop.
+   - Orders can never be hard-deleted (`DELETE` is disabled) so financial and 
+     inventory records remain auditable.
+   - Direct `PATCH` edits on an order are locked to staff/admin users so a 
+     customer cannot modify order totals or force their own status to `delivered`.
+
+B. Fulfillment & Delivery Progression (Staff Workflow):
+   - Every new order starts as `pending`.
+   - Through the dedicated admin status endpoint (`/update_status/`), shop 
+     staff advance the order through:
+         pending -> confirmed -> packing -> out_for_delivery -> delivered
+   - Along the way, staff can assign a delivery rider (`assigned_to`) and mark 
+     `payment_status` as `paid` once cash (COD) or QR payment is collected.
+   - The first time an order is marked `delivered`, the backend automatically 
+     records the exact `delivered_at` timestamp.
+
+C. Payment Modes & Shop Credit (Khata):
+   - Supports three local payment methods:
+     1. Cash on Delivery (`cod`) -> starts as `unpaid`, marked `paid` on delivery.
+     2. QR / Digital Wallet (`qr`) -> starts as `unpaid`, marked `paid` on verification.
+     3. Shop Credit (`khata`) -> immediately sets `payment_status = credit` 
+        ("Added to Khata") at checkout for trusted regular customers.
+
+--------------------------------------------------------------------------------
+6. CANCELLATION & ATOMIC INVENTORY RESTORATION
+--------------------------------------------------------------------------------
+- Cancelling an order goes through a dedicated `/cancel/` action rather than 
+  a generic status update so inventory is always restored safely:
+  1. Guards:
+     - Already-cancelled or already-delivered orders cannot be cancelled.
+     - Customers can only self-cancel while the order is still `pending` 
+       (once packing or delivery begins, only shop staff can cancel).
+  2. Atomic Stock Return:
+     - Inside a database transaction, the backend loops through the order's 
+       items and adds each purchased quantity back to `ProductVarient.stock_quantity` 
+       using database-level addition (preventing race conditions with live shoppers).
+     - Marks `status = cancelled`, records `cancelled_at` and an optional 
+       `cancellation_reason`, and preserves the cancelled order for shop records.
+
+--------------------------------------------------------------------------------
+7. END-TO-END SYSTEM SUMMARY (AT A GLANCE)
+--------------------------------------------------------------------------------
+1. Customer logs in with phone -> receives JWT Access + Refresh tokens.
+2. Customer browses active Categories & Products -> picks pack variants (`SKU`).
+3. Customer checks out with saved address or manual address -> backend locks 
+   variant rows, verifies stock, deducts inventory, snapshots prices/address, 
+   calculates delivery fee, and issues a `JG-...` order receipt.
+4. Shop staff filters orders -> packs items, assigns rider, updates payment/delivery 
+   status -> or cancels order (automatically returning stock to shelves).
+================================================================================
+
+
+#IMPORTANT
+## Why we are not using CART !!
+
+We skipped a database Cart model because storing the shopping cart directly in the user's browser (localStorage + Zustand in Next.js) eliminates unnecessary database writes, makes "Add to Cart" feel instant, and lets shoppers fill their cart before logging in.
+For a local grocery MVP, creating Cart and CartItem tables in PostgreSQL means every single + or - button click triggers an API request, a database query, and a loading spinner. Instead, your backend treats the cart as stateless until checkout, while your frontend manages the active cart state.
+
+Why We Didn't Build a Cart Model in Django
+
+• Zero API latency on cart actions: Adding items, changing quantities, or removing items updates instantly in the browser (0 ms delay) without hitting your Django server.
+• Guest-friendly browsing: Customers can browse products and build their entire grocery list before creating an account or logging in—then simply log in at the final checkout step without losing their items.
+• Fewer database tables & cleanup jobs: You don't need extra Cart / CartItem models, serializers, viewsets, or cron jobs to delete abandoned carts from inactive users.
+
+How the Cart Works End-to-End Without a Backend Model
+
+
+1. During Shopping (100% Frontend — Zustand + localStorage)
+
+• When a customer clicks Add to Cart on a product pack size (e.g., Aashirvaad Atta 5 kg), Next.js saves a lightweight object in Zustand (persisted automatically to browser localStorage so refreshing the page keeps the cart)
+================================================================================
+
+json
+{
+  "variant_id": "22222222-aaaa-bbbb-cccc-000000000002",
+  "product_name": "Aashirvaad Whole Wheat Atta",
+  "pack_label": "5 kg",
+  "unit_price": "355.00",
+  "image": "/media/products/atta.jpg",
+  "quantity": 2
+}
+================================================================================
+
+• product_name, unit_price, and image are stored in localStorage only for rendering the UI cart drawer (calculating estimated subtotals and showing thumbnails).
+
+2. At Checkout (Frontend → Django POST /api/orders/)
+
+• When the customer clicks Place Order, Next.js strips out all display fields (ignoring cached prices or names) and sends only the variant IDs and quantities to OrderCreateSerializer:json
+
+================================================================================
+{
+  "address_id": "99999999-1111-2222-3333-444444444444",
+  "payment_method": "cod",
+  "items": [
+    { "variant_id": "22222222-aaaa-bbbb-cccc-000000000002", "quantity": 2 }
+  ]
+}
+================================================================================
+
+3. Backend Verification & Conversion to OrderItem
+
+• Django's OrderCreateSerializer.create() acts as the source of truth:
+	1. Looks up the real ProductVarient rows in PostgreSQL using variant_id.
+	2. Verifies each variant is still is_active=True and has enough stock_quantity.
+	3. Calculates the real subtotal, delivery_fee, and total_amount from live database prices (so even if an item's price changed while sitting in localStorage for two days, the order uses the true current price).
+	4. Deducts stock and saves permanent Order and OrderItem rows.
+• Once Django returns 201 Created, Next.js calls clearCart() in Zustand to empty localStorage and redirects to the order confirmation page.
+
+One Edge Case to Handle in Next.js
+
+• Stale cart items: If a customer leaves an item in localStorage for days and that product goes out of stock or gets deactivated before they check out, POST /api/orders/ returns a 400 Bad Request ("Insufficient stock..." or "Some of the selected items are unavailable..."). Your checkout page simply displays that toast/alert so the customer can remove or adjust that item.
